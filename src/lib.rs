@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! SigmaOS-auth-agents: auth agents component model.
 //!
 //! Real implementation: agents, events, validation, deterministic storage.
