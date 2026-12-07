@@ -1,240 +1,293 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-auth-agents: auth agents component model.
+//! SigmaOS-auth-agents: PolicyKit authentication-agent management.
 //!
-//! Real implementation: agents, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Real implementation over `pkaction` and `pkcheck`
+//! (`SIGMAOS_PKACTION`, `SIGMAOS_PKCHECK` overridable): enumerate
+//! registered actions with their implicit authorization defaults,
+//! check whether the current process/session is authorized for an
+//! action, list and revoke temporary authorizations, and inventory
+//! polkit rules files (.rules/.pkla under rules.d dirs).
+//! Fail-fast on backend errors — authorization is never assumed.
 
 use std::collections::BTreeMap;
 use std::fmt;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Agent {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[derive(Debug)]
-pub enum AuthAgentsError {
-    EmptyAgentName,
-    DuplicateAgent(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
+pub enum AuthError {
+    BackendNotFound(&'static str),
+    BackendFailed { tool: &'static str, stderr: String },
+    Parse(String),
 }
 
-impl fmt::Display for AuthAgentsError {
+impl fmt::Display for AuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyAgentName => write!(f, "agent name must not be empty"),
-            Self::DuplicateAgent(id) => write!(f, "duplicate agent {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+            Self::BackendNotFound(t) => write!(f, "{t} not found"),
+            Self::BackendFailed { tool, stderr } => {
+                write!(f, "{tool} failed: {}", stderr.trim())
+            }
+            Self::Parse(m) => write!(f, "polkit output parse error: {m}"),
         }
     }
 }
 
-impl std::error::Error for AuthAgentsError {}
+impl std::error::Error for AuthError {}
 
+/// Implicit authorization defaults for one action.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActionDefaults {
+    pub any: String,
+    pub inactive: String,
+    pub active: String,
+}
+
+/// A registered PolicyKit action.
+#[derive(Debug, Clone, Default)]
+pub struct PolicyAction {
+    pub id: String,
+    pub description: String,
+    pub message: String,
+    pub vendor: String,
+    pub vendor_url: String,
+    pub icon: String,
+    pub defaults: ActionDefaults,
+    /// Annotations like exec.path / exec.allow_gui.
+    pub annotations: BTreeMap<String, String>,
+}
+
+/// A polkit rules file on disk.
+#[derive(Debug, Clone)]
+pub struct RulesFile {
+    pub path: PathBuf,
+    /// "rules" (JS) or "pkla" (local authority).
+    pub kind: String,
+    pub size: u64,
+}
+
+/// Authentication-agent backend.
 pub struct AuthAgents {
-    pub name: String,
-    agents: BTreeMap<String, Agent>,
-    events: BTreeMap<String, Event>,
+    pkaction: PathBuf,
+    pkcheck: PathBuf,
 }
 
 impl AuthAgents {
-    pub fn new(name: impl Into<String>) -> Self {
+    /// Env-overridable: SIGMAOS_PKACTION, SIGMAOS_PKCHECK.
+    pub fn new() -> Self {
         Self {
-            name: name.into(),
-            agents: BTreeMap::new(),
-            events: BTreeMap::new(),
+            pkaction: bin("SIGMAOS_PKACTION", "pkaction"),
+            pkcheck: bin("SIGMAOS_PKCHECK", "pkcheck"),
         }
     }
 
-    pub fn add_agent(&mut self, item: Agent) -> Result<(), AuthAgentsError> {
-        if item.name.trim().is_empty() {
-            return Err(AuthAgentsError::EmptyAgentName);
+    fn run(&self, tool: &'static str, bin: &Path, args: &[&str]) -> Result<String, AuthError> {
+        let out = Command::new(bin)
+            .args(args)
+            .output()
+            .map_err(|_| AuthError::BackendNotFound(tool))?;
+        if !out.status.success() {
+            return Err(AuthError::BackendFailed {
+                tool,
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
         }
-        let id = item.id.clone();
-        if self.agents.contains_key(&id) {
-            return Err(AuthAgentsError::DuplicateAgent(id.clone()));
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// All registered action ids: `pkaction`.
+    pub fn actions(&self) -> Result<Vec<String>, AuthError> {
+        let out = self.run("pkaction", &self.pkaction, &[])?;
+        Ok(out
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect())
+    }
+
+    /// Verbose info for one action: `pkaction --action-id <id> --verbose`.
+    pub fn action_info(&self, id: &str) -> Result<PolicyAction, AuthError> {
+        let out = self.run(
+            "pkaction",
+            &self.pkaction,
+            &["--action-id", id, "--verbose"],
+        )?;
+        parse_action_verbose(id, &out)
+    }
+
+    /// Check authorization for an action in this process context:
+    /// `pkcheck --action-id <id> --process <pid>` (defaults to self).
+    /// Returns Ok(true) authorized, Ok(false) not authorized, Err on
+    /// backend failure.
+    pub fn check(&self, action_id: &str, pid: Option<u32>) -> Result<bool, AuthError> {
+        let pid = pid.unwrap_or_else(std::process::id);
+        let out = Command::new(&self.pkcheck)
+            .args(["--action-id", action_id, "--process", &pid.to_string()])
+            .output()
+            .map_err(|_| AuthError::BackendNotFound("pkcheck"))?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            Some(2) | Some(3) | Some(4) => Ok(false), // not authorized variants
+            _ => Err(AuthError::BackendFailed {
+                tool: "pkcheck",
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            }),
         }
-        self.agents.insert(id, item);
-        Ok(())
     }
 
-    pub fn agent_count(&self) -> usize {
-        self.agents.len()
+    /// List temporary authorizations: `pkcheck --list-temp`.
+    pub fn temp_authorizations(&self) -> Result<String, AuthError> {
+        self.run("pkcheck", &self.pkcheck, &["--list-temp"])
     }
 
-    pub fn get_agent(&self, id: &str) -> Option<&Agent> {
-        self.agents.get(id)
+    /// Revoke all temporary authorizations for this session.
+    pub fn revoke_temp(&self) -> Result<(), AuthError> {
+        self.run("pkcheck", &self.pkcheck, &["--revoke-temp"])
+            .map(|_| ())
     }
 
-    pub fn add_event(&mut self, event: Event) -> Result<(), AuthAgentsError> {
-        if event.subject.trim().is_empty() {
-            return Err(AuthAgentsError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn agents(&self) -> impl Iterator<Item = &Agent> {
-        self.agents.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.agents.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, AuthAgentsError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(AuthAgentsError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || AuthAgentsError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_agent(Agent {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+    /// Inventory polkit rules files under the standard dirs.
+    pub fn rules_files(&self) -> Vec<RulesFile> {
+        let mut files = Vec::new();
+        for dir in [
+            "/etc/polkit-1/rules.d",
+            "/usr/share/polkit-1/rules.d",
+            "/etc/polkit-1/localauthority",
+            "/var/lib/polkit-1/localauthority",
+        ] {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                let kind = if name.ends_with(".rules") {
+                    "rules"
+                } else if name.ends_with(".pkla") {
+                    "pkla"
+                } else {
+                    continue;
+                };
+                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                files.push(RulesFile {
+                    path: p,
+                    kind: kind.to_string(),
+                    size,
+                });
             }
         }
-        Ok(store)
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        files
     }
+}
+
+impl Default for AuthAgents {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn bin(env: &str, default: &str) -> PathBuf {
+    std::env::var_os(env)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(default))
+}
+
+/// Parse `pkaction --verbose` output for one action.
+///
+/// Real shape:
+/// ```text
+/// com.example.action:
+///   description:       Does a thing
+///   message:           Authentication is required
+///   vendor:            Example
+///   vendor_url:        https://example.com/
+///   icon:              system-software-package-manager
+///   implicit any:      auth_admin_keep
+///   implicit inactive: auth_admin_keep
+///   implicit active:   yes
+///   annotation:        org.freedesktop.policykit.exec.path -> /usr/bin/x
+/// ```
+pub fn parse_action_verbose(id: &str, text: &str) -> Result<PolicyAction, AuthError> {
+    let mut a = PolicyAction {
+        id: id.to_string(),
+        ..Default::default()
+    };
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.ends_with(':') && t.starts_with(id) {
+            continue;
+        }
+        // "key:   value" or "annotation:  k -> v"
+        if let Some(rest) = t.strip_prefix("annotation:") {
+            if let Some((k, v)) = rest.trim().split_once("->") {
+                a.annotations
+                    .insert(k.trim().to_string(), v.trim().to_string());
+            }
+            continue;
+        }
+        let Some((k, v)) = t.split_once(':') else {
+            continue;
+        };
+        let k = k.trim();
+        let v = v.trim();
+        match k {
+            "description" => a.description = v.to_string(),
+            "message" => a.message = v.to_string(),
+            "vendor" => a.vendor = v.to_string(),
+            "vendor_url" => a.vendor_url = v.to_string(),
+            "icon" => a.icon = v.to_string(),
+            "implicit any" => a.defaults.any = v.to_string(),
+            "implicit inactive" => a.defaults.inactive = v.to_string(),
+            "implicit active" => a.defaults.active = v.to_string(),
+            _ => {}
+        }
+    }
+    Ok(a)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_agent(id: &str, name: &str) -> Agent {
-        Agent {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
+    #[test]
+    fn test_parse_action_verbose() {
+        let text = "com.example.action:\n  description:       Does a thing\n  message:           Auth needed\n  vendor:            Example\n  vendor_url:        https://example.com/\n  icon:              dialog-password\n  implicit any:      auth_admin_keep\n  implicit inactive: auth_admin_keep\n  implicit active:   yes\n  annotation:        org.freedesktop.policykit.exec.path -> /usr/bin/x\n  annotation:        org.freedesktop.policykit.exec.allow_gui -> true\n";
+        let a = parse_action_verbose("com.example.action", text).unwrap();
+        assert_eq!(a.description, "Does a thing");
+        assert_eq!(a.defaults.any, "auth_admin_keep");
+        assert_eq!(a.defaults.active, "yes");
+        assert_eq!(
+            a.annotations
+                .get("org.freedesktop.policykit.exec.path")
+                .unwrap(),
+            "/usr/bin/x"
+        );
+        assert_eq!(
+            a.annotations
+                .get("org.freedesktop.policykit.exec.allow_gui")
+                .unwrap(),
+            "true"
+        );
+    }
+
+    #[test]
+    fn test_backend_missing() {
+        std::env::set_var("SIGMAOS_PKACTION", "/nonexistent/pkaction");
+        let a = AuthAgents::new();
+        assert!(matches!(a.actions(), Err(AuthError::BackendNotFound(_))));
+        std::env::remove_var("SIGMAOS_PKACTION");
+    }
+
+    #[test]
+    fn test_rules_files_real() {
+        let a = AuthAgents::new();
+        // This host has polkit dirs; at minimum the call shouldn't panic.
+        let files = a.rules_files();
+        for f in &files {
+            assert!(f.path.is_absolute());
+            assert!(matches!(f.kind.as_str(), "rules" | "pkla"));
         }
-    }
-
-    #[test]
-    fn test_create() {
-        let m = AuthAgents::new("AuthAgents");
-        assert_eq!(m.name, "AuthAgents");
-        assert_eq!(m.agent_count(), 0);
-        assert_eq!(m.event_count(), 0);
-    }
-
-    #[test]
-    fn test_add_agent() {
-        let mut m = AuthAgents::new("AuthAgents");
-        m.add_agent(sample_agent("a1", "Alpha")).unwrap();
-        assert_eq!(m.agent_count(), 1);
-        assert!(m.get_agent("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = AuthAgents::new("AuthAgents");
-        assert!(m.add_agent(sample_agent("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = AuthAgents::new("AuthAgents");
-        m.add_agent(sample_agent("x", "One")).unwrap();
-        assert!(m.add_agent(sample_agent("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = AuthAgents::new("AuthAgents");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
     }
 }

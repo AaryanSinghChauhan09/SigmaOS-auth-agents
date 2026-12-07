@@ -1,20 +1,17 @@
-//! SigmaOS-auth-agents — CLI over the persistent agent store.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! sigmaos-auth-agents — PolicyKit action/authorization inspection.
 //!
-//! Commands:
-//!   agent add <id> <name> [kind] [detail]
-//!   agent list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
-//!
-//! Store location: `--store PATH`, `$SIGMAOS_AUTH_AGENTS_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/auth-agents.db`.
+//! usage: sigmaos-auth-agents <command>
+//!   actions                     list registered action ids
+//!   info <action-id>            verbose action info
+//!   check <action-id> [pid]     is this process authorized?
+//!   temp                       list temporary authorizations
+//!   revoke-temp                revoke all temp authorizations
+//!   rules                      list polkit rules files
 
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use auth_agents::{Agent, AuthAgents, Event};
+use auth_agents::AuthAgents;
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-auth-agents: {msg}");
@@ -23,53 +20,17 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sigmaos-auth-agents [--store PATH] <command>\n\
+        "usage: sigmaos-auth-agents <command>\n\
          \n\
          commands:\n\
-         \x20 agent add <id> <name> [kind] [detail]\n\
-         \x20 agent list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
+         \x20 actions\n\
+         \x20 info <action-id>\n\
+         \x20 check <action-id> [pid]\n\
+         \x20 temp\n\
+         \x20 revoke-temp\n\
+         \x20 rules"
     );
     std::process::exit(2);
-}
-
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_AUTH_AGENTS_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/auth-agents.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/auth-agents.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("auth-agents.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn main() -> ExitCode {
@@ -77,88 +38,82 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         usage();
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let agents = AuthAgents::new();
+    let Some(cmd) = args.first().map(String::as_str) else {
+        usage()
     };
-    let mut store = match AuthAgents::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
+    let rest = &args[1..];
 
-    let mut dirty = false;
     match cmd {
-        "agent" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_agent(Agent {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        "actions" => match agents.actions() {
+            Ok(ids) => {
+                for id in ids {
+                    println!("{id}");
                 }
+                ExitCode::SUCCESS
             }
-            Some("list") => {
-                for it in store.agents() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
-            }
-            _ => usage(),
+            Err(e) => fail(e),
         },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        "info" => {
+            let Some(id) = rest.first() else { usage() };
+            match agents.action_info(id) {
+                Ok(a) => {
+                    println!("Id: {}", a.id);
+                    if !a.description.is_empty() {
+                        println!("Description: {}", a.description);
+                    }
+                    if !a.message.is_empty() {
+                        println!("Message: {}", a.message);
+                    }
+                    if !a.vendor.is_empty() {
+                        println!("Vendor: {}", a.vendor);
+                    }
+                    if !a.icon.is_empty() {
+                        println!("Icon: {}", a.icon);
+                    }
+                    println!("Implicit any: {}", a.defaults.any);
+                    println!("Implicit inactive: {}", a.defaults.inactive);
+                    println!("Implicit active: {}", a.defaults.active);
+                    for (k, v) in &a.annotations {
+                        println!("Annotation: {k} -> {v}");
+                    }
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(e),
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
+        }
+        "check" => {
+            let Some(id) = rest.first() else { usage() };
+            let pid = rest.get(1).and_then(|s| s.parse::<u32>().ok());
+            match agents.check(id, pid) {
+                Ok(true) => {
+                    println!("authorized");
+                    ExitCode::SUCCESS
                 }
+                Ok(false) => {
+                    println!("not authorized");
+                    ExitCode::from(1)
+                }
+                Err(e) => fail(e),
             }
-            _ => usage(),
+        }
+        "temp" => match agents.temp_authorizations() {
+            Ok(t) => {
+                print!("{t}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
         },
-        "stats" => {
-            println!("agents: {}", store.agent_count());
-            println!("events: {}", store.event_count());
+        "revoke-temp" => match agents.revoke_temp() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(e),
+        },
+        "rules" => {
+            for f in agents.rules_files() {
+                println!("{}\t{}\t{}", f.kind, f.size, f.path.display());
+            }
+            ExitCode::SUCCESS
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }
