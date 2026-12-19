@@ -1,6 +1,6 @@
 ---
 name: sigmaos-auth-agents-maintenance
-description: Maintain SigmaOS-auth-agents (system): auth agents
+description: "Maintain SigmaOS-auth-agents (system): auth agents"
 ---
 
 # SigmaOS-auth-agents Maintenance & Parity Skill
