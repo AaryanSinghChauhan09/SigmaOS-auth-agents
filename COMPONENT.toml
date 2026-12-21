@@ -7,7 +7,7 @@ description = "PolicyKit authentication-agent management"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-auth-agents"]
 depends_on = []
 
 [maturity]
