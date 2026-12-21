@@ -1,6 +1,6 @@
 # SigmaOS-auth-agents
 
-- **Description:** auth agents
+- **Description:** SigmaOS-auth-agents — User Management component for SigmaOS.
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~419 non-empty LOC
 - **Tests:** `tests/` present
