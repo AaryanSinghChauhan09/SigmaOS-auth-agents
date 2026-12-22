@@ -4,7 +4,7 @@ auth agents
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-auth-agents`
 - **Maturity:** Implemented
 - **Language:** rust
 
